@@ -1056,10 +1056,35 @@ async function unwrapAfterSell(minOut) {
     if (got > 0n) await sendTx(unwrapTx(got), "Unwrap");
   } };
 }
+// Graduation transaction. The SDK plans it from a state read at one block; on GIWA's load-balanced RPC that read
+// can land on a replica that disagrees, so when the SDK says "not ready" we re-check the curve directly
+// (status 2 = ready) and build the same permissionless migrate() call it would have built.
+const MIGRATE_ABI = [{ type: "function", name: "migrate", stateMutability: "nonpayable", inputs: [], outputs: [{ type: "address" }] },
+  { type: "function", name: "status", stateMutability: "view", inputs: [], outputs: [{ type: "uint8" }] },
+  { type: "error", name: "MigrationNotReady", inputs: [] }];
+async function migrateTx(ctx) {
+  try { return (await ctx.cc.planMigrateAtBlock(await pc.getBlockNumber())).transaction; }
+  catch (e) {
+    if (!/not ready to migrate/i.test(e.message || "")) throw e;
+    const st = Number(await pc.readContract({ address: ctx.curve, abi: MIGRATE_ABI, functionName: "status" }));
+    if (st === 3) throw new Error("This token has already graduated. Refresh the page.");
+    if (st !== 2) throw new Error("This token is not ready to graduate yet.");
+    return { to: ctx.curve, data: encodeFunctionData({ abi: MIGRATE_ABI, functionName: "migrate" }) };
+  }
+}
+// Can Ammora take this graduation right now? Simulates migrate() without sending anything.
+async function canMigrate(ctx) {
+  try { await pc.simulateContract({ address: ctx.curve, abi: MIGRATE_ABI, functionName: "migrate", account: W.address || ctx.st.creator }); return { ok: true }; }
+  catch (e) {
+    const why = /MigrationNotReady|0x824b6731/i.test(`${e.shortMessage || ""} ${e.message || ""} ${e.cause?.data?.errorName || ""}`) ? "notready" : "other";
+    return { ok: false, why, e };
+  }
+}
+
 // The buy that fills the curve also graduates it: migrate into the Ammora pool right after.
 const graduateStep = (ctx) => ({ label: `🎓 Graduate $${ctx.tok.symbol} into its Ammora pool`, run: async () => {
   let tx = null;
-  for (let i = 0; i < 8 && !tx; i++) { try { tx = (await ctx.cc.planMigrateAtBlock(await pc.getBlockNumber())).transaction; } catch (e) { if (i === 7) throw e; await sleep(2000); } }
+  for (let i = 0; i < 8 && !tx; i++) { try { tx = await migrateTx(ctx); } catch (e) { if (i === 7) throw e; await sleep(2000); } }
   await sendTx(tx, "Graduation");
   launchCache.at = 0;
   toast(`🎓 $${esc(ctx.tok.symbol)} graduated into its Ammora pool!`, "ok", 9000);
@@ -1215,12 +1240,19 @@ function migrateBox(ctx) {
   $("#trade").innerHTML = `<h3>Ready to graduate</h3>
     <div class="alert info" style="margin:0">The bonding curve is full. One permissionless transaction moves its liquidity into a permanent Ammora pool, where trading continues.</div>
     <button class="btn pri block" id="mig" data-wl="Graduate to Ammora pool">${W.address ? "Graduate to Ammora pool" : "Connect wallet to graduate"}</button>
-    <div class="help">Costs gas only. The SDK checks that the curve is authentic and ready before building the transaction.</div>`;
+    <div class="help" id="migh">Costs gas only. The SDK checks that the curve is authentic and ready before building the transaction.</div>`;
+  canMigrate(ctx).then((r) => {
+    if (r.ok || !$("#mig")) return;
+    if (r.why === "notready") {
+      $("#mig").disabled = true; $("#mig").dataset.wl = "Waiting for Ammora"; $("#mig").textContent = "Waiting for Ammora";
+      $("#migh").innerHTML = "The curve is full, but Ammora's contract is not accepting this graduation yet (MigrationNotReady). Nothing is wrong with your wallet; try again later.";
+    }
+  });
   $("#mig").onclick = async () => {
     try {
       await ensureWallet();
       $("#mig").disabled = true;
-      await runSteps("Graduating", [{ label: "Migrate curve → Ammora pool", run: async () => sendTx((await ctx.cc.planMigrateAtBlock(await pc.getBlockNumber())).transaction, "Graduation") }]);
+      await runSteps("Graduating", [{ label: "Migrate curve → Ammora pool", run: async () => sendTx(await migrateTx(ctx), "Graduation") }]);
       launchCache.at = 0;
       render();
     } catch (e) { if (!e.shown) toast(esc(errText(e)), "err", 9000); $("#mig").disabled = false; }
